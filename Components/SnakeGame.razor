@@ -1,0 +1,320 @@
+@using BlazorWebAssemblyApp.Models
+@inject IJSRuntime JSRuntime
+@implements IDisposable
+
+<div class="game-container">
+    <div class="score-panel">
+        <div class="score">Score: @Score</div>
+        <div class="high-score">High Score: @HighScore</div>
+    </div>
+    
+    <div class="canvas-wrapper">
+        <canvas @ref="canvasRef" 
+                width="@CanvasWidth" 
+                height="@CanvasHeight"
+                tabindex="0"
+                @onkeydown="HandleKeyDown"
+                @onkeydown:preventDefault="true">
+        </canvas>
+        
+        @if (State == GameState.GameOver)
+        {
+            <div class="game-overlay">
+                <div class="game-over-content">
+                    <h2>Game Over!</h2>
+                    <p>Final Score: @Score</p>
+                    <button class="restart-button" @onclick="RestartGame">Play Again</button>
+                </div>
+            </div>
+        }
+        else if (State == GameState.NotStarted)
+        {
+            <div class="game-overlay">
+                <div class="game-over-content">
+                    <h2>Snake Game</h2>
+                    <p>Use arrow keys or WASD to move</p>
+                    <button class="restart-button" @onclick="StartGame">Start Game</button>
+                </div>
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    private ElementReference canvasRef;
+    private const int GridSize = 20;
+    private const int CellSize = 20;
+    private const int CanvasWidth = GridSize * CellSize;
+    private const int CanvasHeight = GridSize * CellSize;
+    
+    private List<Position> snake = new();
+    private Position food;
+    private Direction currentDirection = Direction.Right;
+    private Queue<Direction> directionQueue = new();
+    private Direction? lastQueuedDirection = null; // Track the last direction added to queue
+    private Direction? lastProcessedPressedDirection = null; // Track last direction we processed from pressed keys
+    private const int MaxQueueSize = 2; // Allow up to 2 queued direction changes
+    private GameState State = GameState.NotStarted;
+    private int Score = 0;
+    private int HighScore = 0;
+    private Timer? gameTimer;
+    private Random random = new();
+    private double foodRotation = 0;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            await LoadHighScore();
+            await JSRuntime.InvokeVoidAsync("setupKeyboardListeners", DotNetObjectReference.Create(this));
+            await InitializeCanvas();
+            await Render();
+        }
+    }
+
+    private async Task InitializeCanvas()
+    {
+        await JSRuntime.InvokeVoidAsync("initializeCanvas", canvasRef, CanvasWidth, CanvasHeight);
+    }
+
+    private async Task StartGame()
+    {
+        State = GameState.Playing;
+        snake = new List<Position>
+        {
+            new Position(10, 10),
+            new Position(9, 10),
+            new Position(8, 10)
+        };
+        currentDirection = Direction.Right;
+        directionQueue.Clear();
+        lastQueuedDirection = null;
+        lastProcessedPressedDirection = null;
+        Score = 0;
+        SpawnFood();
+        
+        gameTimer?.Dispose();
+        await Render();
+        gameTimer = new Timer(async _ => await GameLoop(), null, TimeSpan.FromMilliseconds(150), TimeSpan.FromMilliseconds(150));
+    }
+
+    private async Task RestartGame()
+    {
+        gameTimer?.Dispose();
+        await StartGame();
+    }
+
+    private async Task GameLoop()
+    {
+        if (State != GameState.Playing)
+            return;
+
+        // Check for currently pressed keys (handles cases where keydown events were missed)
+        // This ensures we catch keys pressed while other keys are held down
+        try
+        {
+            var pressedKeys = await JSRuntime.InvokeAsync<string[]>("getCurrentPressedDirections");
+            if (pressedKeys != null && pressedKeys.Length > 0)
+            {
+                // Find the most relevant pressed key that's different from what we last processed
+                // This handles the case where user presses left, then down while holding left
+                foreach (var key in pressedKeys)
+                {
+                    Direction? keyDirection = key.ToUpper() switch
+                    {
+                        "ARROWUP" or "W" => Direction.Up,
+                        "ARROWDOWN" or "S" => Direction.Down,
+                        "ARROWLEFT" or "A" => Direction.Left,
+                        "ARROWRIGHT" or "D" => Direction.Right,
+                        _ => null
+                    };
+                    
+                    if (keyDirection.HasValue && keyDirection.Value != lastProcessedPressedDirection)
+                    {
+                        // Only process if it's a new key press we haven't seen yet
+                        HandleKeyPress(key);
+                        lastProcessedPressedDirection = keyDirection.Value;
+                        break; // Process one new key per tick to avoid spam
+                    }
+                }
+            }
+            else
+            {
+                // No keys pressed, reset tracking
+                lastProcessedPressedDirection = null;
+            }
+        }
+        catch
+        {
+            // Ignore JS interop errors
+        }
+
+        // Process queued direction change if available
+        if (directionQueue.Count > 0)
+        {
+            currentDirection = directionQueue.Dequeue();
+            // Update lastQueuedDirection to the next item in queue, or null if queue is empty
+            lastQueuedDirection = directionQueue.Count > 0 ? directionQueue.Peek() : null;
+        }
+        
+        MoveSnake();
+
+        if (CheckCollision())
+        {
+            State = GameState.GameOver;
+            gameTimer?.Dispose();
+            await CheckHighScore();
+            StateHasChanged();
+            return;
+        }
+
+        if (snake[0] == food)
+        {
+            Score++;
+            SpawnFood();
+            await CheckHighScore();
+        }
+        else
+        {
+            snake.RemoveAt(snake.Count - 1);
+        }
+
+        foodRotation += 0.1;
+        await Render();
+    }
+
+    private void MoveSnake()
+    {
+        var head = snake[0];
+        var newHead = currentDirection switch
+        {
+            Direction.Up => new Position(head.X, head.Y - 1),
+            Direction.Down => new Position(head.X, head.Y + 1),
+            Direction.Left => new Position(head.X - 1, head.Y),
+            Direction.Right => new Position(head.X + 1, head.Y),
+            _ => head
+        };
+        snake.Insert(0, newHead);
+    }
+
+    private bool CheckCollision()
+    {
+        var head = snake[0];
+        
+        // Wall collision
+        if (head.X < 0 || head.X >= GridSize || head.Y < 0 || head.Y >= GridSize)
+            return true;
+
+        // Self collision
+        for (int i = 1; i < snake.Count; i++)
+        {
+            if (snake[i] == head)
+                return true;
+        }
+
+        return false;
+    }
+
+    private void SpawnFood()
+    {
+        do
+        {
+            food = new Position(random.Next(0, GridSize), random.Next(0, GridSize));
+        } while (snake.Contains(food));
+    }
+
+    private async Task Render()
+    {
+        await JSRuntime.InvokeVoidAsync("renderGame", canvasRef, snake, food, foodRotation, CellSize);
+    }
+
+    [JSInvokable]
+    public void HandleKeyPress(string key)
+    {
+        if (State != GameState.Playing)
+            return;
+
+        // Determine the requested direction
+        Direction? requestedDirection = key.ToUpper() switch
+        {
+            "ARROWUP" or "W" => Direction.Up,
+            "ARROWDOWN" or "S" => Direction.Down,
+            "ARROWLEFT" or "A" => Direction.Left,
+            "ARROWRIGHT" or "D" => Direction.Right,
+            _ => null
+        };
+
+        if (!requestedDirection.HasValue)
+            return;
+
+        Direction newDirection = requestedDirection.Value;
+
+        // Don't allow reversing direction
+        if ((currentDirection == Direction.Up && newDirection == Direction.Down) ||
+            (currentDirection == Direction.Down && newDirection == Direction.Up) ||
+            (currentDirection == Direction.Left && newDirection == Direction.Right) ||
+            (currentDirection == Direction.Right && newDirection == Direction.Left))
+        {
+            return; // Ignore reverse direction
+        }
+
+        // Determine what direction to check against (current or last queued)
+        Direction directionToCheck = lastQueuedDirection ?? currentDirection;
+        
+        // Don't queue if it's the same as the direction we're checking against
+        if (newDirection == directionToCheck)
+            return;
+        
+        // Don't allow queuing a direction that would reverse the direction we're checking against
+        if ((directionToCheck == Direction.Up && newDirection == Direction.Down) ||
+            (directionToCheck == Direction.Down && newDirection == Direction.Up) ||
+            (directionToCheck == Direction.Left && newDirection == Direction.Right) ||
+            (directionToCheck == Direction.Right && newDirection == Direction.Left))
+        {
+            return; // Ignore reverse direction
+        }
+        
+        // Queue the direction if we have space
+        if (directionQueue.Count < MaxQueueSize)
+        {
+            directionQueue.Enqueue(newDirection);
+            lastQueuedDirection = newDirection;
+        }
+    }
+
+    private void HandleKeyDown(KeyboardEventArgs e)
+    {
+        HandleKeyPress(e.Key);
+    }
+
+    private async Task LoadHighScore()
+    {
+        try
+        {
+            var scoreStr = await JSRuntime.InvokeAsync<string>("getLocalStorageItem", "snakeHighScore");
+            if (!string.IsNullOrEmpty(scoreStr) && int.TryParse(scoreStr, out int score))
+            {
+                HighScore = score;
+                StateHasChanged();
+            }
+        }
+        catch
+        {
+            HighScore = 0;
+        }
+    }
+
+    private async Task CheckHighScore()
+    {
+        if (Score > HighScore)
+        {
+            HighScore = Score;
+            await JSRuntime.InvokeVoidAsync("setLocalStorageItem", "snakeHighScore", HighScore.ToString());
+        }
+    }
+
+    public void Dispose()
+    {
+        gameTimer?.Dispose();
+    }
+}
